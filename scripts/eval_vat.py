@@ -11,7 +11,7 @@ project_root = os.path.dirname(current_dir)
 sys.path.insert(0, project_root)
 
 # 导入我们写好的时序组件
-from gazelle.model import get_gazelle_model, GazeLLETemporal
+from gazelle.model import get_gazelle_model, GazeLLETemporal, GazeLLEGateMamba
 from gazelle.dataloader import GazeVideoDataset, collate_fn
 from gazelle.utils import vat_auc, vat_l2
 
@@ -36,13 +36,13 @@ def main():
     # 1. 实例化模型并套上时序包装器
     base_model, transform = get_gazelle_model(args.model_name)
     # base_model.load_gazelle_state_dict(torch.load(args.init_ckpt, map_location='cpu', weights_only=True)) 
-    model = GazeLLETemporal(
-        base_model.backbone, 
-        clip_length=args.clip_length, 
-        inout=True, 
-        fusion_type=args.fusion_type,
-    )
-    
+    # model = GazeLLETemporal(
+    #     base_model.backbone, 
+    #     clip_length=args.clip_length, 
+    #     inout=True, 
+    #     fusion_type=args.fusion_type,
+    # )
+    model = GazeLLEGateMamba(base_model.backbone, clip_length=args.clip_length, inout=True)
     # 2. 加载你微调后的时序权重
     # print(f"Loading temporal weights from {args.ckpt_path}...")
     # model.load_gazelle_state_dict(torch.load(args.ckpt_path, map_location='cpu'))

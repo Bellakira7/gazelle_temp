@@ -4,7 +4,7 @@ import os
 import copy
 from PIL import Image
 import numpy as np
-
+import torchvision.transforms.functional as TF
 import gazelle.utils as utils
 
 def load_data_vat_sequence(file):
@@ -196,6 +196,20 @@ class GazeVideoDataset(torch.utils.data.dataset.Dataset):
         do_flip = np.random.sample() <= 0.5 if self.aug else False
         do_jitter = np.random.sample() <= 0.5 if self.aug else False
 
+        do_color = np.random.sample() <= 0.8 if self.aug else False # 80%概率颜色抖动
+        do_gray = np.random.sample() <= 0.2 if self.aug else False  # 20%概率变灰度图
+        do_autocontrast = np.random.sample() <= 0.2 if self.aug else False # 20%概率自动对比度
+        do_sharpness = np.random.sample() <= 0.2 if self.aug else False # 20%概率锐化
+
+        if do_color:
+            # 提前生成整个 Clip 共享的随机抖动系数
+            b_factor = np.random.uniform(0.7, 1.3) # 亮度
+            c_factor = np.random.uniform(0.7, 1.3) # 对比度
+            s_factor = np.random.uniform(0.7, 1.3) # 饱和度
+            h_factor = np.random.uniform(-0.1, 0.1) # 色相 (注意色相的浮动范围很小)
+            
+        if do_sharpness:
+            sharpness_factor = np.random.uniform(1.5, 2.5) # 锐化系数
         if do_crop:
             # 读取第一帧获取宽高 (假设一个 clip 内分辨率不变)
             tmp_img_path = os.path.join(self.path, frames_data[0]['path'])
@@ -237,6 +251,18 @@ class GazeVideoDataset(torch.utils.data.dataset.Dataset):
                     img, bbox, gazex, gazey = utils.horiz_flip(img, bbox, gazex, gazey, inout)
                 if do_jitter:
                     bbox = utils.apply_bbox_jitter(img, bbox, jitter_ratios)
+
+                if do_color:
+                    img = TF.adjust_brightness(img, b_factor)
+                    img = TF.adjust_contrast(img, c_factor)
+                    img = TF.adjust_saturation(img, s_factor)
+                    img = TF.adjust_hue(img, h_factor)
+                if do_gray:
+                    img = TF.to_grayscale(img, num_output_channels=3) # 保持3通道
+                if do_autocontrast:
+                    img = TF.autocontrast(img)
+                if do_sharpness:
+                    img = TF.adjust_sharpness(img, sharpness_factor)
             # ------------------------------------------
 
             width, height = img.size

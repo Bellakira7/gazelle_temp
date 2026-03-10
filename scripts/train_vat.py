@@ -20,7 +20,7 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 project_root = os.path.dirname(current_dir)
 sys.path.insert(0, project_root)
 from gazelle.dataloader import GazeDataset, collate_fn, GazeVideoDataset
-from gazelle.model import get_gazelle_model, GazeLLETemporal
+from gazelle.model import get_gazelle_model, GazeLLETemporal, GazeLLEGateMamba, GazeLLEHeatmapMamba
 from gazelle.utils import vat_auc, vat_l2
 
 parser = argparse.ArgumentParser()
@@ -41,7 +41,29 @@ parser.add_argument("--fusion_type", type=str, default="residual")
 parser.add_argument('--accumulation_steps', type=int, default=1, help='梯度累加步数')
 args = parser.parse_args()
 
+class FocalLoss(nn.Module):
+    def __init__(self, alpha=0.6, gamma=2.0):
+        super(FocalLoss, self).__init__()
+        # VAT数据集中 in-frame(1) 约占60%，out-frame(0) 约占40%
+        # alpha 用于平衡正负样本权重，gamma 用于挖掘困难样本
+        self.alpha = alpha
+        self.gamma = gamma
+        self.bce = nn.BCELoss(reduction='none')
 
+    def forward(self, inputs, targets):
+        # inputs: 经过 Sigmoid 的概率值 [0, 1]
+        bce_loss = self.bce(inputs, targets)
+        # 计算 pt: 如果 target=1 则 pt=inputs, 否则 pt=1-inputs
+        pt = torch.where(targets == 1.0, inputs, 1.0 - inputs)
+        # 计算 focal weight: (1 - pt)^gamma
+        focal_weight = (1.0 - pt) ** self.gamma
+        # 计算 alpha weight
+        alpha_weight = torch.where(targets == 1.0, self.alpha, 1.0 - self.alpha)
+        
+        # 最终 loss: alpha * (1-pt)^gamma * BCE
+        loss = alpha_weight * focal_weight * bce_loss
+        return torch.mean(loss)
+    
 def main():
     # DDP: 1. 初始化分布式进程组
     dist.init_process_group(backend='nccl')
@@ -57,7 +79,7 @@ def main():
 
     base_model, transform = get_gazelle_model(args.model)
     base_model.load_gazelle_state_dict(torch.load(args.init_ckpt, map_location='cpu', weights_only=True)) 
-    model = GazeLLETemporal(base_model.backbone, clip_length=7, inout=True, fusion_type=args.fusion_type)
+    model = GazeLLEHeatmapMamba(base_model.backbone, clip_length=7, inout=True)
     if local_rank == 0:
         print("Initializing from {}".format(args.init_ckpt))
     
@@ -65,10 +87,11 @@ def main():
     model.load_gazelle_state_dict(base_model.get_gazelle_state_dict())
     # DDP: 3. 将模型移动到对应的 local_rank 上
     model.to(local_rank)
+    # model.freeze_spatial_backbone()
 
-    # 冻结骨干网络
-    # for param in model.backbone.parameters(): 
-    #     param.requires_grad = False
+    #冻结骨干网络
+    for param in model.backbone.parameters(): 
+        param.requires_grad = False
         
     if local_rank == 0:
         print(f"Learnable parameters: {sum(p.numel() for p in model.parameters() if p.requires_grad)}")
@@ -109,59 +132,24 @@ def main():
         eval_dl = torch.utils.data.DataLoader(eval_dataset, batch_size=args.batch_size, shuffle=False, collate_fn=collate_fn, num_workers=args.n_workers)
 
     heatmap_loss_fn = nn.BCELoss()
-    inout_loss_fn = nn.BCELoss()
-    backbone_params = []
-    temporal_params = []
-    inout_params = []
-
-    for name, param in model.named_parameters():
-        if not param.requires_grad:
-            continue # 安全过滤掉不需要梯度的参数
-            
-        # 1. 归类时序和融合模块参数 (新模块，需要正常学习率)
-        if "temporal" in name or "fusion" in name:
-            temporal_params.append(param)
-        # 2. 归类 Inout 模块参数 (没被训练过的分支，需要正常学习率)
-        elif "inout" in name:
-            inout_params.append(param)
-        # 3. 剩下的全部归为原始空间网络参数 (已经满级，只需要极小学习率微调)
-        else:
-            backbone_params.append(param)
-
-    if local_rank == 0:
-        print(f"Param Groups: Backbone({len(backbone_params)}), Temporal({len(temporal_params)}), Inout({len(inout_params)})")
-
+    inout_loss_fn = FocalLoss(alpha=0.6, gamma=2.0)
+    # trainable_params = [p for p in model.parameters() if p.requires_grad]
+    # optimizer = torch.optim.AdamW(trainable_params, lr=1e-3, weight_decay=1e-4)
     param_groups = [
-        # 空间网络：使用 5e-6，保护预训练的完美表征不被破坏
-        {'params': backbone_params, 'lr': 5e-6},
-        # 时序网络：使用 1e-4，逼迫它快速学习前后帧的运动逻辑
-        {'params': temporal_params, 'lr': 1e-4},
-        # Inout 网络：使用 1e-4 快速拟合 0/1 分类
-        {'params': inout_params, 'lr': 1e-4}
+        {'params': [param for name, param in model.named_parameters() if "inout" in name], 'lr': args.lr_inout},
+        {'params': [param for name, param in model.named_parameters() if "inout" not in name], 'lr': args.lr_non_inout}
     ]
-    
-    # 推荐使用 AdamW 替代 Adam，加上 weight_decay 泛化更好，能降低 L2 误差
-    optimizer = torch.optim.AdamW(param_groups, weight_decay=1e-4)
-    # param_groups = [
-    #     {'params': [param for name, param in model.named_parameters() if "inout" in name], 'lr': args.lr_inout},
-    #     {'params': [param for name, param in model.named_parameters() if "inout" not in name], 'lr': args.lr_non_inout}
-    # ]
-    # optimizer = torch.optim.Adam(param_groups)
-
+    optimizer = torch.optim.Adam(param_groups)
     for epoch in range(args.max_epochs):
-        # DDP: 6. 每一个 epoch 必须打乱 sampler 的随机种子，否则每个 epoch 喂的数据顺序都一样
         train_sampler.set_epoch(epoch)
         
-        # TRAIN EPOCH
         model.train()
         
-        # 新增：只让主进程显示进度条
         if local_rank == 0:
             train_iterator = tqdm(train_dl, desc=f"Train Epoch {epoch+1}/{args.max_epochs}")
         else:
             train_iterator = train_dl
 
-        # 【核心修改 1】在 Epoch 一开始清空梯度
         optimizer.zero_grad()
 
         for cur_iter, batch in enumerate(train_iterator):
@@ -171,10 +159,8 @@ def main():
             heatmaps = heatmaps.to(local_rank)
             inout_tensor = inout.to(local_rank)
             
-            # 判断当前 step 是否是需要累加的 step (即不进行更新的 step)
             is_accumulating = (cur_iter + 1) % args.accumulation_steps != 0
 
-            # 【核心修改 2】DDP 高级技巧：累加阶段取消跨卡梯度同步，大幅提升训练速度！
             from contextlib import nullcontext
             sync_context = model.no_sync() if is_accumulating else nullcontext()
 
@@ -197,32 +183,22 @@ def main():
 
                 inout_loss = inout_loss_fn(inout_preds, target_inout.float())
                 
-                # 计算总 Loss
                 loss = heatmap_loss + args.inout_loss_lambda * inout_loss
-                
-                # 【核心修改 3】缩放 Loss，保证累加后的梯度量级与完整 Batch 一致
                 loss = loss / args.accumulation_steps
-                
-                # 反向传播，累加梯度（注意：这里不再有 optimizer.zero_grad()）
                 loss.backward()
 
-            # 【核心修改 4】只有当达到累加步数，或者当前是本 epoch 的最后一个 batch 时，才更新参数
             if not is_accumulating or (cur_iter + 1) == len(train_iterator):
                 optimizer.step()
-                optimizer.zero_grad() # 更新完立刻清空，为下一轮累加做准备
+                optimizer.zero_grad() 
 
-                # 进度条更新 (为了直观，把 Loss 乘回来显示)
                 if local_rank == 0:
                     train_iterator.set_postfix({'loss': f"{(loss.item() * args.accumulation_steps):.4f}"})
 
-        # DDP: 只有主进程保存模型，并进行验证
         if local_rank == 0:
             ckpt_path = os.path.join(exp_dir, 'epoch_{}.pt'.format(epoch))
-            # DDP: 注意这里需要加 .module，因为模型被 DDP 包装过一层
-            torch.save(model.module.get_gazelle_state_dict(include_backbone=True), ckpt_path)
+            torch.save(model.module.get_gazelle_state_dict(), ckpt_path)
             print("Saved checkpoint to {}".format(ckpt_path))
 
-            # EVAL EPOCH (仅在 Rank 0 执行)
             print(f"Running evaluation for Epoch {epoch+1}")
             model.eval()
             l2s = []
@@ -230,40 +206,26 @@ def main():
             all_inout_preds = []
             all_inout_gts = []
             
-            # 验证阶段进度条
             eval_iterator = tqdm(eval_dl, desc=f"Eval Epoch {epoch+1}")
             
             for cur_iter, batch in enumerate(eval_iterator):
                 imgs, bboxes, gazex, gazey, inout, heights, widths = batch
 
-                # ---------------------------------------------------------
-                # 1. 确定中心帧索引
-                # ---------------------------------------------------------
                 T = imgs.shape[1]
                 target_idx = T // 2
 
-                # ---------------------------------------------------------
-                # 2. 时序前向传播
-                # ---------------------------------------------------------
                 with torch.no_grad():
-                    # 直接传入整个 [B, T, 4] 的 bboxes，不需要再包成 list
                     preds = model.module({"images": imgs.to(local_rank), "bboxes": bboxes})
 
                 heatmap_preds = torch.stack(preds['heatmap']).squeeze(dim=1)
                 inout_preds = torch.stack(preds['inout']).squeeze(dim=1)
                 
-                # ---------------------------------------------------------
-                # 3. 提取中心帧真实标签
-                # 原维度: gazex 是 [B, T, 1]
-                # 切片后: target_gazex 是 [B, 1]
-                # ---------------------------------------------------------
                 target_inout = inout[:, target_idx]
                 target_gazex = gazex[:, target_idx]
                 target_gazey = gazey[:, target_idx]
                 
                 for i in range(heatmap_preds.shape[0]):
-                    if target_inout[i] == 1: # in-frame (基于中心帧判断)
-                        # target_gazex[i][0] 取出当前 batch 第 i 个样本的目标中心帧 X 坐标
+                    if target_inout[i] == 1: 
                         auc = vat_auc(heatmap_preds[i], target_gazex[i][0], target_gazey[i][0])
                         l2 = vat_l2(heatmap_preds[i], target_gazex[i][0], target_gazey[i][0])
                         aucs.append(auc)
@@ -278,10 +240,8 @@ def main():
 
             print("EVAL RESULT: AUC={}, L2={}, Inout AP={}".format(round(epoch_auc, 4), round(epoch_l2, 4), round(epoch_inout_ap, 4)))
 
-        # DDP: 7. 这一步非常关键！让其他 GPU 等待 Rank 0 验证/保存完毕，再一起进入下一个 Epoch
         dist.barrier()
 
-    # DDP: 训练结束，销毁进程组
     dist.destroy_process_group()
 
 if __name__ == '__main__':
