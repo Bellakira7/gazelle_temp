@@ -1,7 +1,31 @@
-torchrun --nproc_per_node=6 scripts/train_vat.py \
+# torchrun --nproc_per_node=4 scripts/train_vat.py \
+#     --data_path /home/kong/dataset/videoattentiontarget \
+#     --model gazelle_ms_dinov2_vitl14_inout \
+#     --init_ckpt /home/kong/ylq/gazelle_temp/experiments/train_gazelle_vitl_gazefollow_ms_SpatialWeight_di+en/2026-03-16_20-29-59/epoch_14.pt \
+#     --exp_name train_gazelle_vitl_vat_ms_SpatialWeight_di+en \
+#     --accumulation_steps 1 \
+#     --batch_size 64 \
+#     --gaze_dir_lambda 0 \
+#     --scale_dir_lambda 0 \
+#     --entropy_lambda 0 \
+#     --diversity_lambda 0
+
+torchrun --nproc_per_node=4 scripts/train_vat.py \
     --data_path /home/kong/dataset/videoattentiontarget \
-    --model gazelle_dinov2_vitb14_inout \
-    --init_ckpt /home/kong/ylq/gazelle_temp/checkpoints/gazelle_dinov2_vitb14.pt \
-    --exp_name train_gazelle_vitb_vat_heatmapmamba \
+    --model gazelle_ms_dinov2_vitl14_inout \
+    --init_ckpt /home/kong/ylq/gazelle_temp/experiments/train_gazelle_vitl_gazefollow_ms_SpatialWeight/2026-03-13_15-51-29/epoch_14.pt \
+    --exp_name train_gazelle_vitl_vat_ms_SpatialWeight \
     --accumulation_steps 1 \
-    --batch_size 64
+    --batch_size 64 \
+    --gaze_dir_lambda 0 \
+    --scale_dir_lambda 0 \
+    --diversity_lambda 0
+
+# torchrun --nproc_per_node=4 scripts/train_vattemp.py \
+#     --data_path /home/kong/dataset/videoattentiontarget \
+#     --model gazelle_mst_dinov2_vitl14_inout \
+#     --init_model gazelle_ms_dinov2_vitl14 \
+#     --init_ckpt /home/kong/ylq/gazelle_temp/experiments/train_gazelle_vitl_gazefollow_ms_SpatialWeight/2026-03-13_15-51-29/epoch_14.pt \
+#     --exp_name train_gazelle_vitl_vat_mst_SpatialWeight \
+#     --accumulation_steps 4 \
+#     --batch_size 16

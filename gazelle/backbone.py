@@ -28,7 +28,7 @@ class Backbone(nn.Module, ABC):
 class DinoV2Backbone(Backbone):
     def __init__(self, model_name):
         super(DinoV2Backbone, self).__init__()
-        self.model = torch.hub.load('facebookresearch/dinov2', model_name, trust_repo=True)
+        self.model = torch.hub.load('facebookresearch/dinov2', model_name)
 
     def forward(self, x):
         b, c, h, w = x.shape
@@ -36,6 +36,36 @@ class DinoV2Backbone(Backbone):
         x = self.model.forward_features(x)['x_norm_patchtokens']
         x = x.view(x.size(0), out_h, out_w, -1).permute(0, 3, 1, 2) # "b (out_h out_w) c -> b c out_h out_w"
         return x
+
+    def forward_multi_scale(self, x, layer_indices):
+        """
+        Extract intermediate layer features from DINOv2.
+
+        Args:
+            x:             [B, 3, H, W] input images
+            layer_indices: list of 0-based block indices,
+                           e.g. [2,5,8,11] for ViT-B, [5,11,17,23] for ViT-L
+
+        Returns:
+            list of [B, C, out_h, out_w] feature maps, one per requested layer
+        """
+        b, c, h, w = x.shape
+        out_h, out_w = self.get_out_size((h, w))
+
+        # DINOv2's get_intermediate_layers accepts:
+        #   n: int  -> last n layers
+        #   n: list -> specific layer indices (0-based internally)
+        # reshape=True returns (B, C, H, W) directly
+        features = self.model.get_intermediate_layers(
+            x,
+            n=layer_indices,   # DINOv2 treats list entries as layer indices
+            reshape=True,      # output as (B, C, H, W)
+        )
+        return list(features)
+
+    def get_num_layers(self):
+        """Return total number of transformer blocks."""
+        return len(self.model.blocks)
     
     def get_dimension(self):
         return self.model.embed_dim
