@@ -1,3 +1,488 @@
+# # import argparse
+# # from datetime import datetime
+# # import numpy as np
+# # import os
+# # import random
+# # import torch
+# # import torch.nn as nn
+# # import torch.nn.functional as F
+# # import sys
+
+# # import torch.distributed as dist
+# # from torch.utils.data.distributed import DistributedSampler
+# # from torch.nn.parallel import DistributedDataParallel as DDP
+# # from tqdm import tqdm
+
+# # current_dir = os.path.dirname(os.path.abspath(__file__))
+# # project_root = os.path.dirname(current_dir)
+# # sys.path.insert(0, project_root)
+
+# # from gazelle.dataloader import GazeDataset, collate_fn
+# # from gazelle.model import get_gazelle_model
+# # from gazelle.utils import gazefollow_auc, gazefollow_l2
+
+# # parser = argparse.ArgumentParser()
+# # parser.add_argument('--model', type=str, default="gazelle_dinov2_vitb14")
+# # parser.add_argument('--data_path', type=str, default='./data/gazefollow')
+# # parser.add_argument('--ckpt_save_dir', type=str, default='./experiments')
+# # parser.add_argument('--exp_name', type=str, default='train_gazefollow')
+# # parser.add_argument('--log_iter', type=int, default=10)
+# # parser.add_argument('--max_epochs', type=int, default=15)
+# # parser.add_argument('--batch_size', type=int, default=60)
+# # parser.add_argument('--lr', type=float, default=1e-3)
+# # parser.add_argument('--n_workers', type=int, default=8)
+# # parser.add_argument('--accumulation_steps', type=int, default=1)
+
+# # # ====== Innovation 3: Focal Heatmap Loss ======
+# # parser.add_argument('--focal_heatmap_gamma', type=float, default=2.0,
+# #                     help='gamma for focal heatmap loss (0=standard BCE for ablation)')
+
+# # # ====== Resume ======
+# # parser.add_argument('--resume', type=str, default=None,
+# #                     help='Path to checkpoint dir to resume from')
+# # args = parser.parse_args()
+
+
+# # # =============================================================================
+# # # Innovation 3: Focal Heatmap Loss
+# # # =============================================================================
+# # class FocalHeatmapLoss(nn.Module):
+# #     """
+# #     Focal BCE for heatmap prediction.
+    
+# #     64x64 heatmap 中 >95% 的像素是 easy negatives (背景).
+# #     标准 BCE 的梯度被这些无信息像素主导.
+# #     Focal reweighting 将梯度集中到注视点附近的 hard positives —
+# #     这恰好是多尺度融合中浅层特征 (空间精度) 最能发挥作用的区域.
+    
+# #     gamma=0 退化为标准 BCE (用于消融实验).
+# #     """
+# #     def __init__(self, gamma=2.0):
+# #         super().__init__()
+# #         self.gamma = gamma
+
+# #     def forward(self, pred, target):
+# #         pred = torch.clamp(pred, 1e-6, 1.0 - 1e-6)
+# #         bce = -target * torch.log(pred) - (1.0 - target) * torch.log(1.0 - pred)
+# #         pt = torch.where(target > 0.5, pred, 1.0 - pred)
+# #         focal_weight = (1.0 - pt) ** self.gamma
+# #         return (focal_weight * bce).mean()
+
+
+# # def main():
+# #     dist.init_process_group(backend='nccl')
+# #     local_rank = int(os.environ["LOCAL_RANK"])
+# #     torch.cuda.set_device(local_rank)
+
+# #     if args.resume:
+# #         exp_dir = args.resume
+# #         if local_rank == 0:
+# #             print(f"Resuming from {exp_dir}")
+# #     else:
+# #         if local_rank == 0:
+# #             exp_dir = os.path.join(args.ckpt_save_dir, args.exp_name, datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
+# #             os.makedirs(exp_dir, exist_ok=True)
+
+# #     if local_rank == 0:
+# #         exp_dir_list = [exp_dir]
+# #     else:
+# #         exp_dir_list = [None]
+# #     dist.broadcast_object_list(exp_dir_list, src=0)
+# #     exp_dir = exp_dir_list[0]
+
+# #     model, transform = get_gazelle_model(args.model)
+# #     model.to(local_rank)
+
+# #     for param in model.backbone.parameters():
+# #         param.requires_grad = False
+
+# #     if local_rank == 0:
+# #         print(f"Learnable parameters: {sum(p.numel() for p in model.parameters() if p.requires_grad)}")
+# #         print(f"Focal heatmap gamma: {args.focal_heatmap_gamma}")
+
+# #     model = DDP(model, device_ids=[local_rank], find_unused_parameters=True)
+
+# #     train_dataset = GazeDataset('gazefollow', args.data_path, 'train', transform)
+# #     train_sampler = DistributedSampler(train_dataset)
+# #     train_dl = torch.utils.data.DataLoader(
+# #         train_dataset, batch_size=args.batch_size, shuffle=False,
+# #         sampler=train_sampler, collate_fn=collate_fn, num_workers=args.n_workers
+# #     )
+
+# #     if local_rank == 0:
+# #         eval_dataset = GazeDataset('gazefollow', args.data_path, 'test', transform)
+# #         eval_dl = torch.utils.data.DataLoader(eval_dataset, batch_size=args.batch_size, shuffle=False, collate_fn=collate_fn, num_workers=args.n_workers)
+
+# #     # ★ Focal Heatmap Loss 替代标准 BCE ★
+# #     loss_fn = nn.BCELoss()
+
+# #     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+# #     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.max_epochs, eta_min=1e-7)
+
+# #     best_min_l2 = 1.0
+# #     best_epoch = None
+# #     start_epoch = 0
+
+# #     if args.resume:
+# #         ckpt_files = sorted([f for f in os.listdir(exp_dir) if f.startswith('epoch_') and f.endswith('.pt')])
+# #         if ckpt_files:
+# #             last_ckpt = max(ckpt_files, key=lambda f: int(f.split('_')[1].split('.')[0]))
+# #             last_epoch = int(last_ckpt.split('_')[1].split('.')[0])
+# #             ckpt_path = os.path.join(exp_dir, last_ckpt)
+
+# #             if local_rank == 0:
+# #                 print(f"Found checkpoint: {last_ckpt} (epoch {last_epoch})")
+
+# #             ckpt = torch.load(ckpt_path, map_location=f'cuda:{local_rank}', weights_only=True)
+# #             model.module.load_gazelle_state_dict(ckpt)
+
+# #             training_state_path = os.path.join(exp_dir, 'training_state.pt')
+# #             if os.path.exists(training_state_path):
+# #                 training_state = torch.load(training_state_path, map_location=f'cuda:{local_rank}', weights_only=False)
+# #                 optimizer.load_state_dict(training_state['optimizer'])
+# #                 scheduler.load_state_dict(training_state['scheduler'])
+# #                 best_min_l2 = training_state.get('best_min_l2', 1.0)
+# #                 best_epoch = training_state.get('best_epoch', None)
+# #                 if local_rank == 0:
+# #                     print(f"Restored optimizer & scheduler state (best_min_l2={best_min_l2:.4f})")
+# #             else:
+# #                 if local_rank == 0:
+# #                     print("No training_state.pt found, manually advancing scheduler")
+# #                 for _ in range(last_epoch + 1):
+# #                     scheduler.step()
+
+# #             start_epoch = last_epoch + 1
+# #             if local_rank == 0:
+# #                 print(f"Resuming training from epoch {start_epoch}")
+# #         else:
+# #             if local_rank == 0:
+# #                 print("WARNING: No checkpoint found in resume dir, training from scratch")
+
+# #     for epoch in range(start_epoch, args.max_epochs):
+# #         train_sampler.set_epoch(epoch)
+# #         model.train()
+
+# #         if local_rank == 0:
+# #             train_iterator = tqdm(train_dl, desc=f"Train Epoch {epoch+1}/{args.max_epochs}")
+# #         else:
+# #             train_iterator = train_dl
+
+# #         optimizer.zero_grad()
+
+# #         for cur_iter, batch in enumerate(train_iterator):
+# #             imgs, bboxes, gazex, gazey, inout, heights, widths, heatmaps = batch
+
+# #             is_accumulating = (cur_iter + 1) % args.accumulation_steps != 0
+
+# #             from contextlib import nullcontext
+# #             sync_context = model.no_sync() if is_accumulating else nullcontext()
+
+# #             with sync_context:
+# #                 preds = model({"images": imgs.to(local_rank), "bboxes": [[bbox] for bbox in bboxes]})
+# #                 heatmap_preds = torch.stack(preds['heatmap']).squeeze(dim=1)
+# #                 safe_heatmap_preds = torch.clamp(heatmap_preds, min=1e-6, max=1.0 - 1e-6)
+
+# #                 loss = loss_fn(safe_heatmap_preds, heatmaps.to(local_rank))
+
+# #                 loss = loss / args.accumulation_steps
+# #                 loss.backward()
+
+# #             if not is_accumulating or (cur_iter + 1) == len(train_iterator):
+# #                 optimizer.step()
+# #                 optimizer.zero_grad()
+
+# #                 if local_rank == 0:
+# #                     real_loss = loss.item() * args.accumulation_steps
+# #                     train_iterator.set_postfix({'loss': f"{real_loss:.4f}"})
+
+# #         scheduler.step()
+
+# #         if local_rank == 0:
+# #             ckpt_path = os.path.join(exp_dir, 'epoch_{}.pt'.format(epoch))
+# #             torch.save(model.module.get_gazelle_state_dict(), ckpt_path)
+
+# #             training_state = {
+# #                 'optimizer': optimizer.state_dict(),
+# #                 'scheduler': scheduler.state_dict(),
+# #                 'epoch': epoch,
+# #                 'best_min_l2': best_min_l2,
+# #                 'best_epoch': best_epoch,
+# #             }
+# #             torch.save(training_state, os.path.join(exp_dir, 'training_state.pt'))
+# #             print(f"Saved checkpoint + training state for epoch {epoch}")
+
+# #             print(f"Running evaluation for Epoch {epoch}")
+# #             model.eval()
+# #             avg_l2s = []
+# #             min_l2s = []
+# #             aucs = []
+
+# #             eval_iterator = tqdm(eval_dl, desc=f"Eval Epoch {epoch}")
+
+# #             for cur_iter, batch in enumerate(eval_iterator):
+# #                 imgs, bboxes, gazex, gazey, inout, heights, widths = batch
+
+# #                 with torch.no_grad():
+# #                     preds = model.module({"images": imgs.to(local_rank), "bboxes": [[bbox] for bbox in bboxes]})
+
+# #                 heatmap_preds = torch.stack(preds['heatmap']).squeeze(dim=1)
+# #                 for i in range(heatmap_preds.shape[0]):
+# #                     auc = gazefollow_auc(heatmap_preds[i], gazex[i], gazey[i], heights[i], widths[i])
+# #                     avg_l2, min_l2 = gazefollow_l2(heatmap_preds[i], gazex[i], gazey[i])
+# #                     aucs.append(auc)
+# #                     avg_l2s.append(avg_l2)
+# #                     min_l2s.append(min_l2)
+
+# #             epoch_avg_l2 = np.mean(avg_l2s)
+# #             epoch_min_l2 = np.mean(min_l2s)
+# #             epoch_auc = np.mean(aucs)
+
+# #             print("EVAL EPOCH {}: AUC={}, Min L2={}, Avg L2={}".format(
+# #                 epoch, round(epoch_auc, 4), round(epoch_min_l2, 4), round(epoch_avg_l2, 4)))
+
+# #             if epoch_min_l2 < best_min_l2:
+# #                 best_min_l2 = epoch_min_l2
+# #                 best_epoch = epoch
+
+# #         dist.barrier()
+
+# #     if local_rank == 0:
+# #         print("Completed training. Best Min L2 of {} obtained at epoch {}".format(round(best_min_l2, 4), best_epoch))
+
+# #     dist.destroy_process_group()
+
+# # if __name__ == '__main__':
+# #     random.seed(0)
+# #     np.random.seed(0)
+# #     torch.manual_seed(0)
+# #     main()
+
+# import argparse
+# from datetime import datetime
+# import numpy as np
+# import os
+# import random
+# import torch
+# import torch.nn as nn
+# import torch.nn.functional as F
+# import sys
+
+# import torch.distributed as dist
+# from torch.utils.data.distributed import DistributedSampler
+# from torch.nn.parallel import DistributedDataParallel as DDP
+# from tqdm import tqdm
+
+# current_dir = os.path.dirname(os.path.abspath(__file__))
+# project_root = os.path.dirname(current_dir)
+# sys.path.insert(0, project_root)
+
+# from gazelle.dataloader import GazeDataset, collate_fn
+# from gazelle.model import get_gazelle_model
+# from gazelle.utils import gazefollow_auc, gazefollow_l2
+
+# parser = argparse.ArgumentParser()
+# parser.add_argument('--model', type=str, default="gazelle_dinov2_vitb14")
+# parser.add_argument('--data_path', type=str, default='./data/gazefollow')
+# parser.add_argument('--ckpt_save_dir', type=str, default='./experiments')
+# parser.add_argument('--exp_name', type=str, default='train_gazefollow')
+# parser.add_argument('--log_iter', type=int, default=10)
+# parser.add_argument('--max_epochs', type=int, default=15)
+# parser.add_argument('--batch_size', type=int, default=60)
+# parser.add_argument('--lr', type=float, default=1e-3)
+# parser.add_argument('--n_workers', type=int, default=8)
+# parser.add_argument('--accumulation_steps', type=int, default=1)
+
+# parser.add_argument('--resume', type=str, default=None,
+#                     help='Path to checkpoint dir to resume from')
+# args = parser.parse_args()
+
+
+# def main():
+#     dist.init_process_group(backend='nccl')
+#     local_rank = int(os.environ["LOCAL_RANK"])
+#     torch.cuda.set_device(local_rank)
+
+#     # ====== 目录处理 ======
+#     if args.resume:
+#         exp_dir = args.resume
+#         if local_rank == 0:
+#             print(f"Resuming from {exp_dir}")
+#     else:
+#         if local_rank == 0:
+#             exp_dir = os.path.join(args.ckpt_save_dir, args.exp_name, datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
+#             os.makedirs(exp_dir, exist_ok=True)
+
+#     if local_rank == 0:
+#         exp_dir_list = [exp_dir]
+#     else:
+#         exp_dir_list = [None]
+#     dist.broadcast_object_list(exp_dir_list, src=0)
+#     exp_dir = exp_dir_list[0]
+
+#     model, transform = get_gazelle_model(args.model)
+#     model.to(local_rank)
+
+#     for param in model.backbone.parameters():
+#         param.requires_grad = False
+
+#     if local_rank == 0:
+#         print(f"Learnable parameters: {sum(p.numel() for p in model.parameters() if p.requires_grad)}")
+
+#     model = DDP(model, device_ids=[local_rank], find_unused_parameters=True)
+
+#     train_dataset = GazeDataset('gazefollow', args.data_path, 'train', transform)
+#     train_sampler = DistributedSampler(train_dataset)
+#     train_dl = torch.utils.data.DataLoader(
+#         train_dataset, batch_size=args.batch_size, shuffle=True,
+#         sampler=train_sampler, collate_fn=collate_fn, num_workers=args.n_workers
+#     )
+
+#     if local_rank == 0:
+#         eval_dataset = GazeDataset('gazefollow', args.data_path, 'test', transform)
+#         eval_dl = torch.utils.data.DataLoader(eval_dataset, batch_size=args.batch_size, shuffle=False, collate_fn=collate_fn, num_workers=args.n_workers)
+
+#     loss_fn = nn.BCELoss()
+#     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+#     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.max_epochs, eta_min=1e-7)
+
+#     best_min_l2 = 1.0
+#     best_epoch = None
+#     start_epoch = 0
+
+#     # ====== Resume ======
+#     if args.resume:
+#         ckpt_files = sorted([f for f in os.listdir(exp_dir) if f.startswith('epoch_') and f.endswith('.pt')])
+#         if ckpt_files:
+#             last_ckpt = max(ckpt_files, key=lambda f: int(f.split('_')[1].split('.')[0]))
+#             last_epoch = int(last_ckpt.split('_')[1].split('.')[0])
+#             ckpt_path = os.path.join(exp_dir, last_ckpt)
+
+#             if local_rank == 0:
+#                 print(f"Found checkpoint: {last_ckpt} (epoch {last_epoch})")
+
+#             ckpt = torch.load(ckpt_path, map_location=f'cuda:{local_rank}', weights_only=True)
+#             model.module.load_gazelle_state_dict(ckpt)
+
+#             training_state_path = os.path.join(exp_dir, 'training_state.pt')
+#             if os.path.exists(training_state_path):
+#                 training_state = torch.load(training_state_path, map_location=f'cuda:{local_rank}', weights_only=False)
+#                 optimizer.load_state_dict(training_state['optimizer'])
+#                 scheduler.load_state_dict(training_state['scheduler'])
+#                 best_min_l2 = training_state.get('best_min_l2', 1.0)
+#                 best_epoch = training_state.get('best_epoch', None)
+#                 if local_rank == 0:
+#                     print(f"Restored optimizer & scheduler state (best_min_l2={best_min_l2:.4f})")
+#             else:
+#                 if local_rank == 0:
+#                     print("No training_state.pt found, manually advancing scheduler")
+#                 for _ in range(last_epoch + 1):
+#                     scheduler.step()
+
+#             start_epoch = last_epoch + 1
+#             if local_rank == 0:
+#                 print(f"Resuming training from epoch {start_epoch}")
+#         else:
+#             if local_rank == 0:
+#                 print("WARNING: No checkpoint found in resume dir, training from scratch")
+
+#     for epoch in range(start_epoch, args.max_epochs):
+#         train_sampler.set_epoch(epoch)
+#         model.train()
+
+#         if local_rank == 0:
+#             train_iterator = tqdm(train_dl, desc=f"Train Epoch {epoch+1}/{args.max_epochs}")
+#         else:
+#             train_iterator = train_dl
+
+#         optimizer.zero_grad()
+
+#         for cur_iter, batch in enumerate(train_iterator):
+#             imgs, bboxes, gazex, gazey, inout, heights, widths, heatmaps = batch
+
+#             is_accumulating = (cur_iter + 1) % args.accumulation_steps != 0
+
+#             from contextlib import nullcontext
+#             sync_context = model.no_sync() if is_accumulating else nullcontext()
+
+#             with sync_context:
+#                 preds = model({"images": imgs.to(local_rank), "bboxes": [[bbox] for bbox in bboxes]})
+#                 heatmap_preds = torch.stack(preds['heatmap']).squeeze(dim=1)
+#                 safe_heatmap_preds = torch.clamp(heatmap_preds, min=1e-6, max=1.0 - 1e-6)
+#                 loss = loss_fn(safe_heatmap_preds, heatmaps.to(local_rank))
+
+#                 loss = loss / args.accumulation_steps
+#                 loss.backward()
+
+#             if not is_accumulating or (cur_iter + 1) == len(train_iterator):
+#                 optimizer.step()
+#                 optimizer.zero_grad()
+
+#                 if local_rank == 0:
+#                     real_loss = loss.item() * args.accumulation_steps
+#                     train_iterator.set_postfix({'loss': f"{real_loss:.4f}"})
+
+#         scheduler.step()
+
+#         if local_rank == 0:
+#             ckpt_path = os.path.join(exp_dir, 'epoch_{}.pt'.format(epoch))
+#             torch.save(model.module.get_gazelle_state_dict(), ckpt_path)
+
+#             training_state = {
+#                 'optimizer': optimizer.state_dict(),
+#                 'scheduler': scheduler.state_dict(),
+#                 'epoch': epoch,
+#                 'best_min_l2': best_min_l2,
+#                 'best_epoch': best_epoch,
+#             }
+#             torch.save(training_state, os.path.join(exp_dir, 'training_state.pt'))
+#             print(f"Saved checkpoint + training state for epoch {epoch}")
+
+#             # EVAL
+#             print(f"Running evaluation for Epoch {epoch}")
+#             model.eval()
+#             avg_l2s = []
+#             min_l2s = []
+#             aucs = []
+
+#             eval_iterator = tqdm(eval_dl, desc=f"Eval Epoch {epoch}")
+
+#             for cur_iter, batch in enumerate(eval_iterator):
+#                 imgs, bboxes, gazex, gazey, inout, heights, widths = batch
+
+#                 with torch.no_grad():
+#                     preds = model.module({"images": imgs.to(local_rank), "bboxes": [[bbox] for bbox in bboxes]})
+
+#                 heatmap_preds = torch.stack(preds['heatmap']).squeeze(dim=1)
+#                 for i in range(heatmap_preds.shape[0]):
+#                     auc = gazefollow_auc(heatmap_preds[i], gazex[i], gazey[i], heights[i], widths[i])
+#                     avg_l2, min_l2 = gazefollow_l2(heatmap_preds[i], gazex[i], gazey[i])
+#                     aucs.append(auc)
+#                     avg_l2s.append(avg_l2)
+#                     min_l2s.append(min_l2)
+
+#             epoch_avg_l2 = np.mean(avg_l2s)
+#             epoch_min_l2 = np.mean(min_l2s)
+#             epoch_auc = np.mean(aucs)
+
+#             print("EVAL EPOCH {}: AUC={}, Min L2={}, Avg L2={}".format(epoch, round(epoch_auc, 4), round(epoch_min_l2, 4), round(epoch_avg_l2, 4)))
+
+#             if epoch_min_l2 < best_min_l2:
+#                 best_min_l2 = epoch_min_l2
+#                 best_epoch = epoch
+
+#         dist.barrier()
+
+#     if local_rank == 0:
+#         print("Completed training. Best Min L2 of {} obtained at epoch {}".format(round(best_min_l2, 4), best_epoch))
+
+#     dist.destroy_process_group()
+
+# if __name__ == '__main__':
+#     random.seed(0)
+#     np.random.seed(0)
+#     torch.manual_seed(0)
+#     main()
+
 import argparse
 from datetime import datetime
 import numpy as np
@@ -217,7 +702,7 @@ def main():
 
     model = DDP(model, device_ids=[local_rank], find_unused_parameters=True)
 
-    train_dataset = GazeDataset('gazefollow', args.data_path, 'train', transform)
+    train_dataset = GazeDataset('gazefollow', args.data_path, 'train', transform, adaptive_sigma=True, multi_annotator=False)
     train_sampler = DistributedSampler(train_dataset)
     train_dl = torch.utils.data.DataLoader(
         train_dataset, batch_size=args.batch_size, shuffle=False, 
@@ -225,7 +710,7 @@ def main():
     )
     
     if local_rank == 0:
-        eval_dataset = GazeDataset('gazefollow', args.data_path, 'test', transform)
+        eval_dataset = GazeDataset('gazefollow', args.data_path, 'test', transform, adaptive_sigma=True, multi_annotator=False)
         eval_dl = torch.utils.data.DataLoader(eval_dataset, batch_size=args.batch_size, shuffle=False, collate_fn=collate_fn, num_workers=args.n_workers)
 
     loss_fn = nn.BCELoss()

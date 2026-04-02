@@ -3,11 +3,14 @@ from datetime import datetime
 import numpy as np
 import os
 import random
+import urllib.request
+import urllib.parse
 from sklearn.metrics import average_precision_score
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import sys
+import math
 
 import torch.distributed as dist
 from torch.utils.data.distributed import DistributedSampler
@@ -44,25 +47,73 @@ parser.add_argument('--clip_length', type=int, default=7, help='number of frames
 parser.add_argument('--sample_rate', type=int, default=5, help='temporal stride between frames')
 parser.add_argument('--accumulation_steps', type=int, default=1)
 
-# ====== 思路一: 多尺度辅助注视方向损失 ======
-parser.add_argument('--gaze_dir_lambda', type=float, default=0.5,
-                    help='weight for auxiliary gaze direction loss (fused)')
-parser.add_argument('--scale_dir_lambda', type=float, default=0.3,
-                    help='total weight for scale-wise auxiliary gaze direction losses')
-parser.add_argument('--scale_dir_weighting', type=str, default='inverse',
-                    choices=['uniform', 'inverse', 'adaptive'],
-                    help='how to weight per-scale direction losses')
+# ====== Innovation 3: Temporal Consistency Loss ======
+parser.add_argument('--temporal_consistency_lambda', type=float, default=0.5,
+                    help='weight for temporal consistency loss (0=disabled for ablation)')
+parser.add_argument('--tc_shift_threshold', type=float, default=0.05,
+                    help='head shift threshold above which consistency weight drops to ~0')
 
-# ====== 思路二: 融合权重正则化 ======
-parser.add_argument('--entropy_lambda', type=float, default=0.01,
-                    help='weight for fusion weight entropy regularization (anti-collapse)')
-parser.add_argument('--diversity_lambda', type=float, default=0.005,
-                    help='weight for batch diversity regularization on fusion weights')
+# ====== Innovation 3: Class-balanced sampling ======
+parser.add_argument('--balanced_sampling', action='store_true', default=True,
+                    help='use class-balanced sampling for in/out')
+parser.add_argument('--no_balanced_sampling', dest='balanced_sampling', action='store_false',
+                    help='disable class-balanced sampling (for ablation)')
 
 args = parser.parse_args()
 
 
+# =============================================================================
+# DDP-compatible Weighted Sampler
+# =============================================================================
+class DistributedWeightedSampler(torch.utils.data.Sampler):
+    """
+    DDP 兼容的加权采样器。
+    
+    工作流程:
+    1. 每个 epoch 用 (seed + epoch) 生成全局一致的随机数生成器
+    2. 用 torch.multinomial 根据权重做有放回采样, 得到全局索引列表
+    3. 按 rank 切片, 每个 GPU 拿到不重叠的子集
+    4. set_epoch() 保证每个 epoch 采样不同
+    """
+    def __init__(self, weights, num_samples, num_replicas=None, rank=None, seed=0):
+        if num_replicas is None:
+            num_replicas = dist.get_world_size()
+        if rank is None:
+            rank = dist.get_rank()
+
+        self.weights = torch.as_tensor(weights, dtype=torch.float64)
+        self.num_replicas = num_replicas
+        self.rank = rank
+        self.seed = seed
+        self.epoch = 0
+
+        self.total_size = int(math.ceil(num_samples / self.num_replicas)) * self.num_replicas
+        self.num_samples_per_rank = self.total_size // self.num_replicas
+
+    def __iter__(self):
+        g = torch.Generator()
+        g.manual_seed(self.seed + self.epoch)
+
+        indices = torch.multinomial(
+            self.weights, self.total_size, replacement=True, generator=g
+        ).tolist()
+
+        indices = indices[self.rank::self.num_replicas]
+        assert len(indices) == self.num_samples_per_rank
+        return iter(indices)
+
+    def __len__(self):
+        return self.num_samples_per_rank
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
+
+
+# =============================================================================
+# Loss functions
+# =============================================================================
 class FocalLoss(nn.Module):
+    """Focal Loss for in/out classification."""
     def __init__(self, alpha=0.6, gamma=2.0):
         super(FocalLoss, self).__init__()
         self.alpha = alpha
@@ -79,114 +130,84 @@ class FocalLoss(nn.Module):
 
 
 # =============================================================================
-# 思路一: 计算多尺度辅助注视方向损失
+# Innovation 3: Temporal Consistency Loss
 # =============================================================================
-def compute_scale_wise_gaze_dir_loss(scale_gaze_dirs, gt_dir, valid_mask=None,
-                                      weighting='inverse', fusion_weights=None):
+def compute_temporal_consistency_loss(heatmap_pred, gt_heatmaps, bboxes, inout,
+                                       target_idx, shift_threshold=0.05):
     """
-    计算逐尺度的辅助注视方向余弦损失。
-    
-    Args:
-        scale_gaze_dirs: list of K tensors, each (B, 2) — 各尺度的方向预测
-        gt_dir: (B, 2) — 归一化的GT注视方向
-        valid_mask: (B,) bool — 哪些样本有效 (in-frame)
-        weighting: str — 权重策略
-        fusion_weights: (B, K, H, W) — 融合权重 (adaptive模式需要)
-    
-    Returns:
-        loss: scalar
-        per_scale_losses: list of K scalars
+    时序一致性损失: 当头部几乎没动时, 中间帧的预测应与相邻帧的 GT 一致.
     """
-    K = len(scale_gaze_dirs)
-    per_scale_losses = []
+    B, T = gt_heatmaps.shape[:2]
+    target_inout = inout[:, target_idx]
+    loss = 0.0
+    count = 0
 
-    for k in range(K):
-        pred_k = scale_gaze_dirs[k]  # (B, 2)
-        if valid_mask is not None and valid_mask.any():
-            cos_sim = (pred_k[valid_mask] * gt_dir[valid_mask]).sum(dim=-1)
-        elif valid_mask is not None:
-            per_scale_losses.append(torch.tensor(0.0, device=pred_k.device))
+    for dt in [-1, 1]:
+        t = target_idx + dt
+        if t < 0 or t >= T:
             continue
+
+        neighbor_inout = inout[:, t]
+        both_valid = (target_inout > 0.5) & (neighbor_inout > 0.5)
+        if not both_valid.any():
+            continue
+
+        neighbor_gt = gt_heatmaps[:, t]
+
+        mid_center = (bboxes[:, target_idx, :2] + bboxes[:, target_idx, 2:]) / 2.0
+        nbr_center = (bboxes[:, t, :2] + bboxes[:, t, 2:]) / 2.0
+        head_shift = (mid_center - nbr_center).norm(dim=-1)
+
+        smooth_weight = torch.sigmoid(-20.0 * (head_shift - shift_threshold))
+
+        per_sample_l2 = ((heatmap_pred - neighbor_gt) ** 2).mean(dim=(1, 2))
+
+        weighted_loss = (smooth_weight[both_valid] * per_sample_l2[both_valid]).mean()
+        loss = loss + weighted_loss
+        count += 1
+
+    return loss / max(count, 1)
+
+
+# =============================================================================
+# Build balanced sampler for GazeVideoDataset
+# =============================================================================
+def build_balanced_sampler_video(dataset, local_rank=0):
+    """
+    根据中间帧的 in/out 标签构建类别平衡的采样权重。
+    
+    GazeVideoDataset 的 data_idxs 结构:
+      - 视频: (seq_idx, frame_idx, head_idx)
+      - 静态图: (img_idx, head_idx)
+    
+    对于视频, 我们取中间帧 (即 frame_idx 对应的帧) 的 inout 标签作为该 clip 的类别。
+    """
+    inout_labels = []
+
+    for i in range(len(dataset.data_idxs)):
+        if dataset.is_video:
+            seq_idx, frame_idx, head_idx = dataset.data_idxs[i]
+            label = dataset.data[seq_idx]['frames'][frame_idx]['heads'][head_idx]['inout']
         else:
-            cos_sim = (pred_k * gt_dir).sum(dim=-1)
-        per_scale_losses.append((1.0 - cos_sim).mean())
+            img_idx, head_idx = dataset.data_idxs[i]
+            label = dataset.data[img_idx]['heads'][head_idx]['inout']
+        inout_labels.append(label)
 
-    # 计算各尺度权重 beta_k
-    if weighting == 'uniform':
-        betas = [1.0 / K] * K
+    in_count = sum(inout_labels)
+    out_count = len(inout_labels) - in_count
 
-    elif weighting == 'inverse':
-        # 反向加权: 浅层权重更大, 深层更小
-        raw = [K - k for k in range(K)]
-        total = sum(raw)
-        betas = [r / total for r in raw]
+    if local_rank == 0:
+        print(f"  Dataset stats: total={len(inout_labels)}, "
+              f"in-frame={in_count} ({in_count/len(inout_labels):.1%}), "
+              f"out-frame={out_count} ({out_count/len(inout_labels):.1%})")
 
-    elif weighting == 'adaptive':
-        # 自适应: 融合权重低的层给更强监督
-        if fusion_weights is not None:
-            with torch.no_grad():
-                avg_fw = fusion_weights.mean(dim=(0, 2, 3))  # (K,)
-                inv_fw = 1.0 / (avg_fw + 1e-6)
-                betas_tensor = inv_fw / inv_fw.sum()
-                betas = betas_tensor.tolist()
-        else:
-            raw = [K - k for k in range(K)]
-            total = sum(raw)
-            betas = [r / total for r in raw]
+    if out_count == 0 or in_count == 0:
+        weights = [1.0] * len(inout_labels)
     else:
-        betas = [1.0 / K] * K
+        weights = [1.0 / in_count if label == 1 else 1.0 / out_count
+                   for label in inout_labels]
 
-    loss = sum(b * l for b, l in zip(betas, per_scale_losses))
-    return loss, per_scale_losses
-
-
-# =============================================================================
-# 思路二: 融合权重 Batch 多样性正则化
-# =============================================================================
-def compute_fusion_diversity_loss(fusion_weights):
-    """
-    鼓励同一 batch 内不同样本的融合权重分布有差异。
-    
-    Args:
-        fusion_weights: (B, K, H, W) — 归一化的融合权重
-    
-    Returns:
-        diversity_loss: scalar
-    """
-    B = fusion_weights.shape[0]
-    if B < 2:
-        return torch.tensor(0.0, device=fusion_weights.device)
-
-    # 空间平均得到每个样本的尺度分布: (B, K)
-    w_dist = fusion_weights.mean(dim=(2, 3))
-    w_dist = w_dist / (w_dist.sum(dim=1, keepdim=True) + 1e-8)
-
-    # 计算 batch 内 cosine similarity
-    w_norm = F.normalize(w_dist, dim=1)
-    sim_matrix = torch.mm(w_norm, w_norm.t())
-
-    mask = torch.triu(torch.ones(B, B, device=fusion_weights.device), diagonal=1).bool()
-    pairwise_sim = sim_matrix[mask]
-
-    # 最小化平均相似度 = 最大化多样性
-    diversity_loss = pairwise_sim.mean()
-    return diversity_loss
-
-
-def compute_fusion_entropy_loss(fusion_weights):
-    """
-    思路二: 正熵正则 — 防止融合权重坍缩到单一层。
-    
-    Args:
-        fusion_weights: (B, K, H, W)
-    
-    Returns:
-        neg_entropy: scalar (最小化 = 最大化熵 = 防止坍缩)
-    """
-    eps = 1e-8
-    entropy = -torch.sum(fusion_weights * torch.log(fusion_weights + eps), dim=1)
-    neg_entropy = -entropy.mean()
-    return neg_entropy
+    return weights
 
 
 def main():
@@ -215,43 +236,55 @@ def main():
 
     if local_rank == 0:
         print("Transferred static weights to temporal model")
-        print(f"  (temporal_attn + scale_gaze_dir_heads randomly initialized, rest from checkpoint)")
 
     model.to(local_rank)
 
-    for param in model.backbone.parameters(): 
+    for param in model.backbone.parameters():
         param.requires_grad = False
-        
+
     if local_rank == 0:
         print(f"Learnable parameters: {sum(p.numel() for p in model.parameters() if p.requires_grad)}")
-        print(f"Scale-wise dir loss: weighting={args.scale_dir_weighting}, lambda={args.scale_dir_lambda}")
-        print(f"Entropy lambda={args.entropy_lambda}, Diversity lambda={args.diversity_lambda}")
+        print(f"Temporal consistency: lambda={args.temporal_consistency_lambda}, "
+              f"shift_threshold={args.tc_shift_threshold}")
 
-    model = DDP(model, device_ids=[local_rank], find_unused_parameters=True) 
+    model = DDP(model, device_ids=[local_rank], find_unused_parameters=True)
 
     train_dataset = GazeVideoDataset(
-        dataset_name="videoattentiontarget", 
-        path=args.data_path, 
-        split="train", 
-        transform=transform, 
+        dataset_name="videoattentiontarget",
+        path=args.data_path,
+        split="train",
+        transform=transform,
         clip_length=args.clip_length,
         sample_rate=args.sample_rate,
         in_frame_only=False
     )
-    
-    train_sampler = DistributedSampler(train_dataset)
+
+    # ★ Class-balanced sampling ★
+    if args.balanced_sampling:
+        if local_rank == 0:
+            print("Building class-balanced sampler for video dataset...")
+        weights = build_balanced_sampler_video(train_dataset, local_rank)
+        train_sampler = DistributedWeightedSampler(
+            weights=weights,
+            num_samples=len(train_dataset),
+        )
+    else:
+        if local_rank == 0:
+            print("Using standard DistributedSampler (no balancing)")
+        train_sampler = DistributedSampler(train_dataset)
+
     train_dl = torch.utils.data.DataLoader(
-        train_dataset, batch_size=args.batch_size, shuffle=False, 
+        train_dataset, batch_size=args.batch_size, shuffle=False,
         sampler=train_sampler, collate_fn=collate_fn, num_workers=args.n_workers
     )
-    
+
     if local_rank == 0:
         eval_dataset = GazeVideoDataset(
-            dataset_name='videoattentiontarget', 
-            path=args.data_path, 
-            split='test', 
-            transform=transform, 
-            in_frame_only=False, 
+            dataset_name='videoattentiontarget',
+            path=args.data_path,
+            split='test',
+            transform=transform,
+            in_frame_only=False,
             sample_rate=args.sample_rate,
             clip_length=args.clip_length
         )
@@ -261,24 +294,20 @@ def main():
         )
 
     heatmap_loss_fn = nn.BCELoss()
+################把第二个fn由bce换成了focalloss#############
     inout_loss_fn = FocalLoss(alpha=0.6, gamma=2.0)
 
-    # 分组学习率: inout头 / 时序模块 / scale_gaze_dir头 / 其他
+    # 分组学习率: inout头 / 时序模块 / 其他
     param_groups = [
-        {'params': [p for n, p in model.named_parameters() 
-                    if "inout" in n and p.requires_grad], 
+        {'params': [p for n, p in model.named_parameters()
+                    if "inout" in n and p.requires_grad],
          'lr': args.lr_inout},
-        {'params': [p for n, p in model.named_parameters() 
-                    if "temporal" in n and "inout" not in n and p.requires_grad], 
+        {'params': [p for n, p in model.named_parameters()
+                    if "temporal" in n and "inout" not in n and p.requires_grad],
          'lr': 1e-3,
          'weight_decay': 1e-4},
-        # 思路一: scale_gaze_dir heads 使用中等学习率 (推理时丢弃, 可以激进一点)
-        {'params': [p for n, p in model.named_parameters() 
-                    if "scale_gaze_dir" in n and p.requires_grad], 
-         'lr': 1e-3},
-        {'params': [p for n, p in model.named_parameters() 
-                    if "temporal" not in n and "inout" not in n 
-                    and "scale_gaze_dir" not in n and p.requires_grad], 
+        {'params': [p for n, p in model.named_parameters()
+                    if "temporal" not in n and "inout" not in n and p.requires_grad],
          'lr': args.lr_non_inout},
     ]
     param_groups = [g for g in param_groups if len(g['params']) > 0]
@@ -291,7 +320,7 @@ def main():
     for epoch in range(args.max_epochs):
         train_sampler.set_epoch(epoch)
         model.train()
-        
+
         if local_rank == 0:
             train_iterator = tqdm(train_dl, desc=f"Train Epoch {epoch+1}/{args.max_epochs}")
         else:
@@ -301,12 +330,12 @@ def main():
 
         for cur_iter, batch in enumerate(train_iterator):
             imgs, bboxes, gazex, gazey, inout, heights, widths, heatmaps = batch
-            
+
             imgs = imgs.to(local_rank)           # (B, T, C, H, W)
             bboxes = bboxes.to(local_rank)       # (B, T, 4)
             heatmaps = heatmaps.to(local_rank)   # (B, T, 64, 64)
             inout_tensor = inout.to(local_rank)  # (B, T)
-            
+
             is_accumulating = (cur_iter + 1) % args.accumulation_steps != 0
 
             from contextlib import nullcontext
@@ -317,85 +346,41 @@ def main():
                 heatmap_preds = torch.stack(preds['heatmap']).squeeze(dim=1)  # (B, 64, 64)
                 inout_preds = torch.stack(preds['inout']).squeeze(dim=1)      # (B,)
 
-                T = imgs.shape[1] 
-                target_idx = T // 2 
+                T = imgs.shape[1]
+                target_idx = T // 2
                 target_heatmaps = heatmaps[:, target_idx]
                 target_inout = inout_tensor[:, target_idx]
 
                 valid_mask = target_inout.bool()
-                
+
                 if valid_mask.any():
-                    heatmap_loss = heatmap_loss_fn(heatmap_preds[valid_mask], target_heatmaps[valid_mask])
+                    safe_hm = torch.clamp(heatmap_preds[valid_mask], min=1e-6, max=1.0 - 1e-6)
+                    heatmap_loss = heatmap_loss_fn(safe_hm, target_heatmaps[valid_mask])
                 else:
                     heatmap_loss = heatmap_preds.sum() * 0.0
 
                 inout_loss = inout_loss_fn(inout_preds, target_inout.float())
+
                 loss = heatmap_loss + args.inout_loss_lambda * inout_loss
 
-                # ============================================================
-                # 计算 GT 注视方向 (思路一 & 原始辅助损失共用)
-                # ============================================================
-                bbox_mid = bboxes[:, target_idx]  # (B, 4)
-                head_cx = (bbox_mid[:, 0] + bbox_mid[:, 2]) / 2.0
-                head_cy = (bbox_mid[:, 1] + bbox_mid[:, 3]) / 2.0
-                gt_gx = gazex[:, target_idx, 0].float().to(local_rank)
-                gt_gy = gazey[:, target_idx, 0].float().to(local_rank)
-                gt_dir = torch.stack([gt_gx - head_cx, gt_gy - head_cy], dim=-1)
-                gt_dir = F.normalize(gt_dir, dim=-1)
-
-                # --- 原始: 融合后的辅助注视方向损失 ---
-                if preds.get('gaze_dir') is not None and valid_mask.any() and args.gaze_dir_lambda > 0:
-                    gaze_dir_preds = torch.stack(preds['gaze_dir']).squeeze(dim=1)  # (B, 2)
-                    cos_sim = (gaze_dir_preds[valid_mask] * gt_dir[valid_mask]).sum(dim=-1)
-                    gaze_dir_loss = (1.0 - cos_sim).mean()
-                    loss = loss + args.gaze_dir_lambda * gaze_dir_loss
-
-                # ============================================================
-                # 思路一: 多尺度辅助注视方向损失
-                # ============================================================
-                if preds.get('scale_gaze_dirs') is not None and args.scale_dir_lambda > 0:
-                    scale_gaze_dirs = preds['scale_gaze_dirs']
-                    if isinstance(scale_gaze_dirs[0], list):
-                        scale_gaze_dirs = [torch.stack(s).squeeze(1) for s in scale_gaze_dirs]
-
-                    fusion_w = preds.get('fusion_weights', None)
-
-                    scale_dir_loss, per_scale_losses = compute_scale_wise_gaze_dir_loss(
-                        scale_gaze_dirs=scale_gaze_dirs,
-                        gt_dir=gt_dir,
-                        valid_mask=valid_mask,  # VAT: 只对 in-frame 样本计算
-                        weighting=args.scale_dir_weighting,
-                        fusion_weights=fusion_w
+                # ★ Temporal Consistency Loss ★
+                if args.temporal_consistency_lambda > 0:
+                    tc_loss = compute_temporal_consistency_loss(
+                        heatmap_pred=heatmap_preds,
+                        gt_heatmaps=heatmaps,
+                        bboxes=bboxes,
+                        inout=inout_tensor,
+                        target_idx=target_idx,
+                        shift_threshold=args.tc_shift_threshold
                     )
-                    loss = loss + args.scale_dir_lambda * scale_dir_loss
-
-                # ============================================================
-                # 思路二: 融合权重正则化 (熵 + batch 多样性)
-                # ============================================================
-                if preds.get('fusion_weights') is not None:
-                    fusion_w = preds['fusion_weights']
-                    # 处理时序模型可能返回 list 的情况
-                    if isinstance(fusion_w, list):
-                        fusion_w = torch.stack(fusion_w, dim=1)  # (B, T, K, H, W)
-                        # 只取中间帧的融合权重来计算正则
-                        fusion_w = fusion_w[:, target_idx]  # (B, K, H, W)
-
-                    # (a) 熵正则: 防止坍缩
-                    if args.entropy_lambda > 0:
-                        entropy_loss = compute_fusion_entropy_loss(fusion_w)
-                        loss = loss + args.entropy_lambda * entropy_loss
-
-                    # (b) Batch 多样性正则
-                    if args.diversity_lambda > 0:
-                        diversity_loss = compute_fusion_diversity_loss(fusion_w)
-                        loss = loss + args.diversity_lambda * diversity_loss
+                    loss = loss + args.temporal_consistency_lambda * tc_loss
 
                 loss = loss / args.accumulation_steps
                 loss.backward()
 
             if not is_accumulating or (cur_iter + 1) == len(train_iterator):
                 optimizer.step()
-                optimizer.zero_grad() 
+                optimizer.zero_grad()
 
                 if local_rank == 0:
                     train_iterator.set_postfix({'loss': f"{(loss.item() * args.accumulation_steps):.4f}"})
@@ -406,22 +391,10 @@ def main():
             torch.save(model.module.get_gazelle_state_dict(), ckpt_path)
             print("Saved checkpoint to {}".format(ckpt_path))
 
-            # Monitor temporal gate
             if hasattr(model.module, 'temporal_attn'):
-                import math
+                import math as _math
                 g = model.module.temporal_attn.gate.item()
-                print(f"  Temporal gate: raw={g:.4f}, sigmoid={1/(1+math.exp(-g)):.4f}")
-
-            # ====== 思路一/二 诊断: 融合权重统计 ======
-            if preds.get('fusion_weights') is not None:
-                with torch.no_grad():
-                    fw = preds['fusion_weights']
-                    if isinstance(fw, list):
-                        fw = torch.stack(fw, dim=1)[:, target_idx]
-                    fw_mean = fw.mean(dim=(0, 2, 3))
-                    fw_std = fw.mean(dim=(2, 3)).std(dim=0)
-                    print(f"  Fusion weights per scale (mean): {fw_mean.cpu().numpy().round(4)}")
-                    print(f"  Fusion weights per scale (batch std): {fw_std.cpu().numpy().round(4)}")
+                print(f"  Temporal gate: raw={g:.4f}, sigmoid={1/(1+_math.exp(-g)):.4f}")
 
             print(f"Running evaluation for Epoch {epoch+1}")
             model.eval()
@@ -429,9 +402,9 @@ def main():
             aucs = []
             all_inout_preds = []
             all_inout_gts = []
-            
+
             eval_iterator = tqdm(eval_dl, desc=f"Eval Epoch {epoch+1}")
-            
+
             for cur_iter, batch in enumerate(eval_iterator):
                 imgs, bboxes, gazex, gazey, inout, heights, widths = batch
 
@@ -446,18 +419,18 @@ def main():
 
                 heatmap_preds = torch.stack(preds['heatmap']).squeeze(dim=1)
                 inout_preds = torch.stack(preds['inout']).squeeze(dim=1)
-                
+
                 target_inout = inout[:, target_idx]
                 target_gazex = gazex[:, target_idx]
                 target_gazey = gazey[:, target_idx]
-                
+
                 for i in range(heatmap_preds.shape[0]):
-                    if target_inout[i] == 1: 
+                    if target_inout[i] == 1:
                         auc = vat_auc(heatmap_preds[i], target_gazex[i][0], target_gazey[i][0])
                         l2 = vat_l2(heatmap_preds[i], target_gazex[i][0], target_gazey[i][0])
                         aucs.append(auc)
                         l2s.append(l2)
-                        
+
                     all_inout_preds.append(inout_preds[i].item())
                     all_inout_gts.append(target_inout[i].item())
 
@@ -467,6 +440,18 @@ def main():
 
             print("EVAL RESULT: AUC={}, L2={}, Inout AP={}".format(
                 round(epoch_auc, 4), round(epoch_l2, 4), round(epoch_inout_ap, 4)))
+
+            # Telegram notification
+            try:
+                msg = (f"[{args.exp_name}] Epoch {epoch+1}/{args.max_epochs}\n"
+                       f"AUC={round(epoch_auc, 4)}, L2={round(epoch_l2, 4)}, "
+                       f"Inout AP={round(epoch_inout_ap, 4)}")
+                data = urllib.parse.urlencode({'chat_id': '5518723079', 'text': msg}).encode()
+                urllib.request.urlopen(
+                    'https://api.telegram.org/bot8785325062:AAEPSpRspqaRSCIfS4IiwlSGsxDuyomRZyQ/sendMessage',
+                    data, timeout=10)
+            except Exception:
+                pass
 
         dist.barrier()
 
